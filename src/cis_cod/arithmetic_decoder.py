@@ -56,9 +56,7 @@ class ArithmeticDecoder:
         self.start_decoding()
         while True:
             decode_symbol = self.decode_symbol(self.cum_freq)
-            if decode_symbol == self.eof_symbol:
-                break
-            if decode_symbol == ArithmeticDecoder.DECODE_ERR:
+            if decode_symbol in (self.eof_symbol, ArithmeticDecoder.DECODE_ERR):
                 break
             current_byte = self.index_to_char[decode_symbol]
             # Convert back to a signed byte after removing the median offset.

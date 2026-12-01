@@ -57,7 +57,8 @@ class WaveletPlaneDecoder:
         if self.cod_pointer > 1 and cod_data[self.cod_pointer - 2:self.cod_pointer + 1] == b"cod":
             self.cod_pointer += 1
 
-    def read_file(self, input_stream):
+    def read_plane_metadata(self, input_stream):
+        """Read this plane's zero-level and subsampling metadata."""
         self.zero_levels = read_one_byte(input_stream)
         # This plane's subsampling flag controls its width, height, and coefficient-buffer size.
         self.sub_samples = read_one_byte(input_stream)

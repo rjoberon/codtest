@@ -90,12 +90,12 @@ class CodImageDecoder:
             self.level_code_size[i] = read_dword(self.input_cod_file)
         self.adjust_width_height()
         # Each component reads its own subsampling metadata, which determines its coefficient-buffer size.
-        self.yiq_y.read_file(self.input_cod_file)
+        self.yiq_y.read_plane_metadata(self.input_cod_file)
         if self.color_type == COLOR_IMAGE:
             self.yiq_i = WaveletPlaneDecoder()
             self.yiq_q = WaveletPlaneDecoder()
-            self.yiq_i.read_file(self.input_cod_file)
-            self.yiq_q.read_file(self.input_cod_file)
+            self.yiq_i.read_plane_metadata(self.input_cod_file)
+            self.yiq_q.read_plane_metadata(self.input_cod_file)
         header_bytes_read = self.input_cod_file.tell() - header_start
         if header_bytes_read > self.header_size:
             return False
