@@ -233,107 +233,248 @@ class WaveletPlaneDecoder:
             return self.wavelet_recons_t(self.yiq_p, region_height, region_width, self.width)
         return self.wavelet_recons_t_fast(self.yiq_p, region_height, region_width, self.width)
 
-    def wavelet_recons_t(self, coefficients, region_height, region_width, row_stride):
-        workspace = array('h', [0]) * (region_height * region_width)
-        work_current = 0
-        work_next = region_width
-        n6 = 0  # Start of coefficient row 0.
-        n7 = (region_height // 2 + 1) * row_stride  # Start of coefficient row region_height // 2 + 1.
-        n8 = n7 - row_stride  # Start of coefficient row region_height // 2.
+    def _reconstruct_left_boundary_columns(
+        self, coefficients, workspace, region_height, region_width, row_stride
+    ):
+        region_mid = region_width // 2
+        region_mid_right = region_mid + 1
+        workspace_row_index = 0
+        even_column_index = 0
+        odd_column_index = 1
+
+        for _ in range(region_height):
+            left_boundary = workspace[workspace_row_index]
+            left_midpoint = workspace[workspace_row_index + region_mid]
+            right_midpoint = workspace[workspace_row_index + region_mid_right]
+            midpoint_sum = s16(right_midpoint + left_midpoint) >> 1
+            midpoint_difference = s16(right_midpoint - left_midpoint) >> 1
+
+            coefficients[odd_column_index] = s16(left_boundary + midpoint_sum)
+            coefficients[even_column_index] = s16(
+                left_boundary
+                + midpoint_difference
+                - left_midpoint
+                - (left_midpoint << 1)
+            )
+            even_column_index += row_stride
+            odd_column_index += row_stride
+            workspace_row_index += region_width
+
+    def _reconstruct_right_boundary_columns(
+        self, coefficients, workspace, region_height, region_width, row_stride
+    ):
+        right_midpoint = region_width // 2 - 1
+        left_of_right_midpoint = right_midpoint - 1
+        right_boundary = region_width - 1
+        left_of_right_boundary = right_boundary - 1
+        workspace_row_index = 0
+        even_column_index = region_width - 2
+        odd_column_index = even_column_index + 1
+
+        for _ in range(region_height):
+            right_midpoint_value = workspace[workspace_row_index + right_midpoint]
+            left_of_right_midpoint_value = workspace[
+                workspace_row_index + left_of_right_midpoint
+            ]
+            right_boundary_value = workspace[workspace_row_index + right_boundary]
+            left_of_right_boundary_value = workspace[
+                workspace_row_index + left_of_right_boundary
+            ]
+
+            coefficients[odd_column_index] = s16(
+                right_midpoint_value + (s16(right_boundary_value) >> 1)
+            )
+            midpoint_prediction = s16(
+                right_midpoint_value
+                + left_of_right_midpoint_value
+                - right_boundary_value
+            )
+            coefficients[even_column_index] = s16(
+                (((midpoint_prediction << 1) + left_of_right_boundary_value) >> 2)
+                - right_boundary_value
+            )
+            even_column_index += row_stride
+            odd_column_index += row_stride
+            workspace_row_index += region_width
+
+    def _reconstruct_interior_columns(
+        self, coefficients, workspace, region_height, region_width, row_stride
+    ):
+        interior_column_stop = region_width // 2 - 1
+        workspace_row_index = 0
+        even_column_index = 2
+        odd_column_index = even_column_index + 1
+
+        for _ in range(region_height):
+            left_workspace_index = workspace_row_index + 1
+            right_midpoint_index = workspace_row_index + region_width // 2 + 2
+            left_midpoint_index = right_midpoint_index - 1
+            previous_odd_value = coefficients[even_column_index - 1]
+
+            for _ in range(1, interior_column_stop):
+                midpoint_average = s16(
+                    workspace[right_midpoint_index]
+                    + workspace[left_midpoint_index]
+                ) >> 1
+                odd_value = s16(midpoint_average + workspace[left_workspace_index])
+                coefficients[odd_column_index] = odd_value
+                coefficients[even_column_index] = s16(
+                    (s16(previous_odd_value + odd_value) >> 1)
+                    - (workspace[left_midpoint_index] << 1)
+                )
+                left_workspace_index += 1
+                right_midpoint_index += 1
+                left_midpoint_index += 1
+                even_column_index += 2
+                odd_column_index += 2
+                previous_odd_value = odd_value
+
+            workspace_row_index += region_width
+            even_column_index += row_stride - 2 * interior_column_stop + 2
+            odd_column_index = even_column_index + 1
+
+    def _reconstruct_top_workspace_rows(
+        self, coefficients, workspace, region_height, region_width, row_stride
+    ):
+        workspace_upper_row_index = 0
+        workspace_lower_row_index = region_width
+        top_coefficient_index = 0
+        middle_low_coefficient_index = (region_height // 2 + 1) * row_stride
+        middle_coefficient_index = middle_low_coefficient_index - row_stride
+
         for _ in range(region_width):
-            n10 = coefficients[n8]
-            workspace[work_next] = s16(((coefficients[n6] << 1) + coefficients[n7] + n10) >> 2)
-            workspace[work_current] = s16(((coefficients[n6] << 1) + coefficients[n7] - (n10 << 2) - n10 - (n10 << 1)) >> 2)
-            n6 += 1
-            n7 += 1
-            n8 += 1
-            work_current += 1
-            work_next += 1
-        work_current = (region_height - 2) * region_width
-        work_next = work_current + region_width
-        n13 = (region_height // 2 - 1) * row_stride  # Start of coefficient row region_height // 2 - 1.
-        n14 = n13 - row_stride  # Start of coefficient row region_height // 2 - 2.
-        n15 = (region_height - 1) * row_stride  # Start of the last coefficient row.
-        n16 = n15 - row_stride  # Start of the coefficient row before the last.
+            middle_coefficient = coefficients[middle_coefficient_index]
+            top_row_base = (
+                (coefficients[top_coefficient_index] << 1)
+                + coefficients[middle_low_coefficient_index]
+            )
+            workspace[workspace_lower_row_index] = s16((top_row_base + middle_coefficient) >> 2)
+            workspace[workspace_upper_row_index] = s16((top_row_base - (middle_coefficient * 7)) >> 2)
+
+            top_coefficient_index += 1
+            middle_low_coefficient_index += 1
+            middle_coefficient_index += 1
+            workspace_upper_row_index += 1
+            workspace_lower_row_index += 1
+
+    def _reconstruct_bottom_workspace_rows(
+        self, coefficients, workspace, region_height, region_width, row_stride
+    ):
+        workspace_upper_row_index = (region_height - 2) * region_width
+        workspace_lower_row_index = workspace_upper_row_index + region_width
+        lower_middle_coefficient_index = (
+            region_height // 2 - 1
+        ) * row_stride
+        upper_middle_coefficient_index = lower_middle_coefficient_index - row_stride
+        bottom_coefficient_index = (region_height - 1) * row_stride
+        above_bottom_coefficient_index = bottom_coefficient_index - row_stride
+
         for _ in range(region_width):
-            n18 = coefficients[n15]
-            workspace[work_next] = s16(((coefficients[n13] << 1) + n18) >> 2)
-            workspace[work_current] = s16((s16(coefficients[n13] + coefficients[n14]) >> 2) + (s16((n18 << 1) + coefficients[n16]) >> 3) - n18)
-            n13 += 1
-            n14 += 1
-            n15 += 1
-            n16 += 1
-            work_current += 1
-            work_next += 1
+            bottom_coefficient = coefficients[bottom_coefficient_index]
+            workspace[workspace_lower_row_index] = s16(
+                (
+                    (coefficients[lower_middle_coefficient_index] << 1)
+                    + bottom_coefficient
+                )
+                >> 2
+            )
+            workspace[workspace_upper_row_index] = s16(
+                (
+                    s16(
+                        coefficients[lower_middle_coefficient_index]
+                        + coefficients[upper_middle_coefficient_index]
+                    )
+                    >> 2
+                )
+                + (
+                    s16(
+                        (bottom_coefficient << 1)
+                        + coefficients[above_bottom_coefficient_index]
+                    )
+                    >> 3
+                )
+                - bottom_coefficient
+            )
+
+            lower_middle_coefficient_index += 1
+            upper_middle_coefficient_index += 1
+            bottom_coefficient_index += 1
+            above_bottom_coefficient_index += 1
+            workspace_upper_row_index += 1
+            workspace_lower_row_index += 1
+
+    def _reconstruct_interior_workspace_rows(
+        self, coefficients, workspace, region_height, region_width, row_stride
+    ):
         interior_row_stop = region_height // 2 - 1
-        work_next = region_width * 3
-        work_current = region_width * 2
-        n22 = row_stride  # Coefficient row 1, near the top of the input region.
-        n23 = row_stride * (2 + region_height // 2)  # Coefficient row region_height // 2 + 2.
-        n24 = n23 - row_stride  # Coefficient row immediately before n23.
+        workspace_lower_row_index = region_width * 3
+        workspace_upper_row_index = region_width * 2
+        upper_coefficient_row_index = row_stride
+        lower_middle_coefficient_row_index = (
+            2 + region_height // 2
+        ) * row_stride
+        upper_middle_coefficient_row_index = (
+            lower_middle_coefficient_row_index - row_stride
+        )
+
         for _ in range(1, interior_row_stop):
             for _ in range(region_width):
-                n27 = s16((s16(coefficients[n22] << 1) + s16(coefficients[n23] + coefficients[n24])) >> 2)
-                workspace[work_next] = n27
-                workspace[work_current] = s16((s16(workspace[work_current - region_width] + n27) >> 1) - coefficients[n24])
-                n22 += 1
-                n23 += 1
-                n24 += 1
-                work_next += 1
-                work_current += 1
-            n22 += row_stride - region_width
-            n23 += row_stride - region_width
-            n24 = n23 - row_stride
-            work_next += region_width
-            work_current += region_width
-        n29 = 0
-        n30 = region_width // 2 + 1
-        n31 = n30 - 1
-        n32 = 0
-        n33 = 0
-        n34 = 1
-        for _ in range(region_height):
-            n36 = workspace[n32 + n31]
-            coefficients[n34] = s16(workspace[n32 + n29] + (s16(workspace[n32 + n30] + n36) >> 1))
-            coefficients[n33] = s16(workspace[n32 + n29] + (s16(workspace[n32 + n30] - n36) >> 1) - n36 - (n36 << 1))
-            n33 += row_stride
-            n34 += row_stride
-            n32 += region_width
-        n37 = region_width // 2 - 1
-        n38 = n37 - 1
-        n39 = region_width - 1
-        n40 = n39 - 1
-        n41 = 0
-        n42 = region_width - 2
-        n43 = n42 + 1
-        for _ in range(region_height):
-            coefficients[n43] = s16(workspace[n41 + n37] + (s16(workspace[n41 + n39]) >> 1))
-            coefficients[n42] = s16((((s16(workspace[n41 + n37] + workspace[n41 + n38] - workspace[n41 + n39]) << 1) + workspace[n41 + n40]) >> 2) - workspace[n41 + n39])
-            n42 += row_stride
-            n43 += row_stride
-            n41 += region_width
-        interior_column_stop = region_width // 2 - 1
-        n46 = 0
-        n47 = 2
-        n48 = n47 + 1
-        for _ in range(region_height):
-            n50 = n46 + 1
-            n51 = n46 + region_width // 2 + 2
-            n52 = n51 - 1
-            n53 = coefficients[n47 - 1]
-            for _ in range(1, interior_column_stop):
-                n55 = s16((s16(workspace[n51] + workspace[n52]) >> 1) + workspace[n50])
-                coefficients[n48] = n55
-                coefficients[n47] = s16((s16(n53 + n55) >> 1) - (workspace[n52] << 1))
-                n50 += 1
-                n51 += 1
-                n52 += 1
-                n47 += 2
-                n48 += 2
-                n53 = n55
-            n46 += region_width
-            n47 += row_stride - 2 * interior_column_stop + 2
-            n48 = n47 + 1
+                interpolated_value = s16(
+                    (
+                        s16(coefficients[upper_coefficient_row_index] << 1)
+                        + s16(
+                            coefficients[lower_middle_coefficient_row_index]
+                            + coefficients[upper_middle_coefficient_row_index]
+                        )
+                    )
+                    >> 2
+                )
+                workspace[workspace_lower_row_index] = interpolated_value
+                workspace[workspace_upper_row_index] = s16(
+                    (
+                        s16(
+                            workspace[workspace_upper_row_index - region_width]
+                            + interpolated_value
+                        )
+                        >> 1
+                    )
+                    - coefficients[upper_middle_coefficient_row_index]
+                )
+
+                upper_coefficient_row_index += 1
+                lower_middle_coefficient_row_index += 1
+                upper_middle_coefficient_row_index += 1
+                workspace_lower_row_index += 1
+                workspace_upper_row_index += 1
+
+            upper_coefficient_row_index += row_stride - region_width
+            lower_middle_coefficient_row_index += row_stride - region_width
+            upper_middle_coefficient_row_index = (
+                lower_middle_coefficient_row_index - row_stride
+            )
+            workspace_lower_row_index += region_width
+            workspace_upper_row_index += region_width
+
+    def wavelet_recons_t(self, coefficients, region_height, region_width, row_stride):
+        workspace = array('h', [0]) * (region_height * region_width)
+        self._reconstruct_top_workspace_rows(
+            coefficients, workspace, region_height, region_width, row_stride
+        )
+        self._reconstruct_bottom_workspace_rows(
+            coefficients, workspace, region_height, region_width, row_stride
+        )
+        self._reconstruct_interior_workspace_rows(
+            coefficients, workspace, region_height, region_width, row_stride
+        )
+        self._reconstruct_left_boundary_columns(
+            coefficients, workspace, region_height, region_width, row_stride
+        )
+        self._reconstruct_right_boundary_columns(
+            coefficients, workspace, region_height, region_width, row_stride
+        )
+        self._reconstruct_interior_columns(
+            coefficients, workspace, region_height, region_width, row_stride
+        )
         return True
 
     def wavelet_recons_t_fast(self, coefficients, region_height, region_width, row_stride):
