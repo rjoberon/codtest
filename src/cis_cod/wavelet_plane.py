@@ -37,8 +37,8 @@ class WaveletPlaneDecoder:
         self.zero_levels = 0
         self.sub_samples = 0
 
-    def input_begin_of_block(self, cod_data, n, n2):
-        idx = 3 * (self.levels - n) + n2
+    def input_begin_of_block(self, cod_data, n, subband):
+        idx = 3 * (self.levels - n) + subband
         self.max[idx] = get_word(cod_data, self.cod_pointer)
         self.cod_pointer += 2
         self.min[idx] = get_word(cod_data, self.cod_pointer)
@@ -113,13 +113,13 @@ class WaveletPlaneDecoder:
         subband_width = self.width >> (level + 1)
         subband_height = self.height >> (level + 1)
         # Direction is an ASCII subband letter; each pair accepts lowercase and uppercase.
-        if direction == 'l':   # low-frequency quadrant at the top-left origin
+        if direction == 'l':   # (LL) low-frequency quadrant at the top-left origin
             coefficient_index = 0
-        elif direction == 'h': # horizontal-detail quadrant, shifted right by half the width
+        elif direction == 'h': # (HL) horizontal-detail quadrant, shifted right by half the width
             coefficient_index = subband_width
-        elif direction == 'v': # vertical-detail quadrant, shifted down by half the height
+        elif direction == 'v': # (LH) vertical-detail quadrant, shifted down by half the height
             coefficient_index = subband_height * self.width
-        elif direction == 'd': # diagonal-detail quadrant, shifted right and down
+        elif direction == 'd': # (HH) diagonal-detail quadrant, shifted right and down
             coefficient_index = subband_height * self.width + subband_width
         else: # unknown directions use the origin, the same offset as l
             coefficient_index = 0
