@@ -33,29 +33,35 @@ class WaveletPlaneDecoder:
         self.levels = 5
         self.mean = 128
         self.yiq_p = None
-        self.cod_pointer = 0
+        self.cod_data_offset = 0
         self.zero_levels = 0
         self.sub_samples = 0
 
-    def input_begin_of_block(self, cod_data, n, subband):
-        idx = 3 * (self.levels - n) + subband
-        self.max[idx] = get_word(cod_data, self.cod_pointer)
-        self.cod_pointer += 2
-        self.min[idx] = get_word(cod_data, self.cod_pointer)
-        self.cod_pointer += 2
-        self.quantizer[idx] = get_word(cod_data, self.cod_pointer)
-        self.cod_pointer += 2
+    def input_begin_of_block(self, cod_data, level, subband):
+        """Read signed 16-bit max, min, and quantizer metadata for one subband.
+
+        Each value occupies one little-endian word in the stream and is stored in
+        the corresponding per-level/subband slot. The bounds are used during
+        dequantization; the quantizer count also determines the decoded value range.
+        """
+        metadata_index = 3 * (self.levels - level) + subband
+        self.max[metadata_index] = get_word(cod_data, self.cod_data_offset)
+        self.cod_data_offset += 2
+        self.min[metadata_index] = get_word(cod_data, self.cod_data_offset)
+        self.cod_data_offset += 2
+        self.quantizer[metadata_index] = get_word(cod_data, self.cod_data_offset)
+        self.cod_data_offset += 2
 
     def input_end_of_block(self, cod_data):
         """The end of blocks is marked by the ASCII sequence 'cod'"""
-        if cod_data[self.cod_pointer:self.cod_pointer + 3] == b"cod":
-            self.cod_pointer += 3
+        if cod_data[self.cod_data_offset:self.cod_data_offset + 3] == b"cod":
+            self.cod_data_offset += 3
             return
-        if self.cod_pointer > 0 and cod_data[self.cod_pointer - 1:self.cod_pointer + 2] == b"cod":
-            self.cod_pointer += 2
+        if self.cod_data_offset > 0 and cod_data[self.cod_data_offset - 1:self.cod_data_offset + 2] == b"cod":
+            self.cod_data_offset += 2
             return
-        if self.cod_pointer > 1 and cod_data[self.cod_pointer - 2:self.cod_pointer + 1] == b"cod":
-            self.cod_pointer += 1
+        if self.cod_data_offset > 1 and cod_data[self.cod_data_offset - 2:self.cod_data_offset + 1] == b"cod":
+            self.cod_data_offset += 1
 
     def read_plane_metadata(self, input_stream):
         """Read this plane's zero-level and subsampling metadata."""
@@ -76,43 +82,53 @@ class WaveletPlaneDecoder:
     def end_decompress(self):
         pass
 
-    def decompress(self, cod_data, cod_pointer, n):
-        self.cod_pointer = cod_pointer
-        o_buf = [0] * (self.width * self.height)
-        if n == 0:
-            self.input_begin_of_block(cod_data, n, 0)
-            self.cod_pointer = self.codec.decode(cod_data, self.cod_pointer, o_buf, 2 * self.quantizer[3 * self.levels] + 1)
+    def decompress(self, cod_data, cod_data_offset, level):
+        self.cod_data_offset = cod_data_offset
+        decoded_values = [0] * (self.width * self.height)
+        if level == 0:
+            self.input_begin_of_block(cod_data, level, 0)
+            self.cod_data_offset = self.codec.decode(cod_data, self.cod_data_offset, decoded_values, 2 * self.quantizer[3 * self.levels] + 1)
             self.input_end_of_block(cod_data)
-            if not self.data_rearr(o_buf, n, 0):
+            if not self.data_rearr(decoded_values, level, 0):
                 return -1
-        elif n < self.levels - self.zero_levels + 1:
+        elif level < self.levels - self.zero_levels + 1:
             for subband_index in range(3):
-                self.input_begin_of_block(cod_data, n, subband_index)
-                if n < self.levels - self.zero_levels:
-                    self.cod_pointer = self.codec.decode(cod_data, self.cod_pointer, o_buf, 2 * self.quantizer[3 * (self.levels - n) + subband_index] + 2)
+                self.input_begin_of_block(cod_data, level, subband_index)
+                if level < self.levels - self.zero_levels:
+                    self.cod_data_offset = self.codec.decode(cod_data, self.cod_data_offset, decoded_values, 2 * self.quantizer[3 * (self.levels - level) + subband_index] + 2)
                 else:
-                    self.cod_pointer = self.codec.decode(cod_data, self.cod_pointer, o_buf, 2 * self.quantizer[3 * (self.levels - n) + subband_index] + 1)
+                    self.cod_data_offset = self.codec.decode(cod_data, self.cod_data_offset, decoded_values, 2 * self.quantizer[3 * (self.levels - level) + subband_index] + 1)
                 self.input_end_of_block(cod_data)
-                if not self.data_rearr(o_buf, n, subband_index):
+                if not self.data_rearr(decoded_values, level, subband_index):
                     return -1
         if cod_data is None:
             return -1
-        if n < self.levels - self.zero_levels + 1 and not self.wavelet_dequantization(n):
+        if level < self.levels - self.zero_levels + 1 and not self.wavelet_dequantization(level):
             return -1
-        if n > 0 and not self.wavelet_reconstruction(n):
+        if level > 0 and not self.wavelet_reconstruction(level):
             return -1
-        return self.cod_pointer
+        return self.cod_data_offset
 
-    def set_dequantization(self, count, level, direction, band_max, band_min):
-        if count == 0:
+    def set_dequantization(self, quantizer_count, level, direction, band_max, band_min):
+        """Rescale decoded values in the selected subband to coefficient values.
+
+        Args:
+            quantizer_count: Per-subband quantizer value used as the scale divisor.
+            level: Wavelet decomposition level that determines the subband dimensions.
+            direction: Lowercase subband selector: ``l`` (low), ``h`` (horizontal),
+                ``v`` (vertical), or ``d`` (diagonal).
+            band_max: Positive coefficient bound recorded for this subband.
+            band_min: Negative coefficient bound recorded for this subband.
+        """
+        if quantizer_count == 0:
             positive_scale = 0.0
             negative_scale = 0.0
         else:
-            positive_scale = band_max / count
-            negative_scale = band_min / -count
+            positive_scale = band_max / quantizer_count
+            negative_scale = band_min / -quantizer_count
         subband_width = self.width >> (level + 1)
         subband_height = self.height >> (level + 1)
-        # Direction is an ASCII subband letter; each pair accepts lowercase and uppercase.
+        # Direction is a lowercase ASCII subband letter.
         if direction == 'l':   # (LL) low-frequency quadrant at the top-left origin
             coefficient_index = 0
         elif direction == 'h': # (HL) horizontal-detail quadrant, shifted right by half the width
@@ -134,28 +150,26 @@ class WaveletPlaneDecoder:
             coefficient_index += self.width - subband_width
         return True
 
-    def wavelet_dequantization(self, n):
-        level = self.levels - n
-        if level < self.levels:
-            self.set_dequantization(self.quantizer[level * 3],     level,     'v', self.max[level * 3], self.min[level * 3])
-            self.set_dequantization(self.quantizer[level * 3 + 1], level,     'h', self.max[level * 3 + 1], self.min[level * 3 + 1])
-            self.set_dequantization(self.quantizer[level * 3 + 2], level,     'd', self.max[level * 3 + 2], self.min[level * 3 + 2])
+    def wavelet_dequantization(self, level):
+        subband_level = self.levels - level
+        if level == 0:
+            self.set_dequantization(self.quantizer[subband_level * 3],     subband_level - 1, 'l', self.max[subband_level * 3],     self.min[subband_level * 3])
         else:
-            self.set_dequantization(self.quantizer[level * 3],     level - 1, 'l', self.max[level * 3], self.min[level * 3])
+            self.set_dequantization(self.quantizer[subband_level * 3],     subband_level,     'v', self.max[subband_level * 3],     self.min[subband_level * 3])
+            self.set_dequantization(self.quantizer[subband_level * 3 + 1], subband_level,     'h', self.max[subband_level * 3 + 1], self.min[subband_level * 3 + 1])
+            self.set_dequantization(self.quantizer[subband_level * 3 + 2], subband_level,     'd', self.max[subband_level * 3 + 2], self.min[subband_level * 3 + 2])
         return True
 
-    def data_rearr(self, decoded_values, n, n2):
+    def data_rearr(self, decoded_values, level, subband_index):
         yiq_p = self.yiq_p
         decoded_value_index = 0
         subband_start_indices = [0, 0, 0]
         subband_row_offsets = [0, 0, 0]
         subband_column_offsets = [0, 0, 0]
-        if n == 0:
-            subband_height = self.height >> (self.levels - n)
-            subband_width = self.width >> (self.levels - n)
-        else:
-            subband_height = self.height >> (self.levels - n + 1)
-            subband_width = self.width >> (self.levels - n + 1)
+        subband_level = self.levels - level
+        subband_shift = subband_level if level == 0 else subband_level + 1
+        subband_height = self.height >> subband_shift
+        subband_width = self.width >> subband_shift
         # Subbands 0, 1, and 2 occupy the lower-left, upper-right, and lower-right quadrants.
         # Row and column offsets also give each subband's flattened start index using self.width.
         subband_start_indices[1] = subband_width
@@ -167,8 +181,8 @@ class WaveletPlaneDecoder:
         subband_column_offsets[0] = 0
         subband_row_offsets[2] = subband_height
         subband_column_offsets[2] = subband_width
-        # n == 0 is the coarsest low-frequency (LL) band, stored at the buffer origin.
-        if n == 0:
+        # Level 0 is the coarsest low-frequency (LL) band, stored at the buffer origin.
+        if level == 0:
             coefficient_index = 0
             for _ in range(subband_height):
                 for _ in range(subband_width):
@@ -178,11 +192,13 @@ class WaveletPlaneDecoder:
                 coefficient_index += self.width - subband_width
         else:
             # Higher levels carry detail subbands; skip coefficients already covered by a zero tree.
-            zero_tree_threshold = self.quantizer[3 * (self.levels - n) + n2] + 1
-            coefficient_index = subband_start_indices[n2]
+            # This reserved decoded value signals a new root; it is not the descendant sentinel.
+            zero_tree_threshold = self.quantizer[3 * subband_level + subband_index] + 1
+            coefficient_index = subband_start_indices[subband_index]
             for subband_row_index in range(subband_height):
                 for subband_column_index in range(subband_width):
                     if yiq_p[coefficient_index] == ZERO_TREE_NODE:
+                        # A prior root marked this descendant, so it has no separate decoded value.
                         yiq_p[coefficient_index] = 0
                         coefficient_index += 1
                     else:
@@ -191,9 +207,9 @@ class WaveletPlaneDecoder:
                         if yiq_p[coefficient_index] == zero_tree_threshold:
                             # This value marks a zero-tree root; mark its descendants and clear it.
                             self.set_up_zero_tree(
-                                coefficient_row=subband_row_index + subband_row_offsets[n2],
-                                coefficient_column=subband_column_index + subband_column_offsets[n2],
-                                start_level=n,
+                                coefficient_row=subband_row_index + subband_row_offsets[subband_index],
+                                coefficient_column=subband_column_index + subband_column_offsets[subband_index],
+                                start_level=level,
                                 zero_tree_marker=ZERO_TREE_NODE,
                                 stop_level=self.levels - self.zero_levels,
                             )
@@ -215,7 +231,7 @@ class WaveletPlaneDecoder:
             stop_level: Exclusive upper bound for the levels to mark.
         """
         block_size = 2
-        block_start_index = (coefficient_row << 1) * self.width + (coefficient_column << 1)
+        block_start_index = (coefficient_row * 2) * self.width + (coefficient_column * 2)
         for _ in range(start_level, stop_level):
             row_index = block_start_index
             for _ in range(block_size):
@@ -223,8 +239,8 @@ class WaveletPlaneDecoder:
                     self.yiq_p[row_index] = zero_tree_marker
                     row_index += 1
                 row_index += self.width - block_size
-            block_size <<= 1
-            block_start_index <<= 1
+            block_size *= 2
+            block_start_index *= 2
 
     def wavelet_reconstruction(self, level):
         region_height = self.height >> (self.levels - level)
